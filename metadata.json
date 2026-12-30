@@ -1,0 +1,6 @@
+{
+  "name": "Kidzo",
+  "description": "School bus management app with Admin, Driver, and Parent portals, student QR codes, Photo Picker scanning, simulated route maps, SOS alert, and boarding notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Kidzo</string>
+    <string name="demo_banner_admin">Demo only: use test names. Saved locally on this device.</string>
+    <string name="demo_banner_driver">Demo only: use test names. Local demo mode.</string>
+    <string name="demo_banner_parent">Demo only: use test names. Local demo mode.</string>
+    <string name="switch_app_cd">Switch between Admin, Driver, and Parent</string>
+    <string name="replay_intro_cd">Show onboarding slides</string>
+    <string name="save_qr_cd">Save QR code to gallery</string>
+    <string name="copy_credentials_cd">Copy login credentials</string>
+    <string name="delete_item_cd">Delete entry</string>
+    <string name="emergency_call_number">112</string>
+    <string name="notification_channel_dropped_id" translatable="false">kidzo_dropped_alerts</string>
+    <string name="notification_channel_dropped_name">Drop-off Alerts</string>
+    <string name="notification_channel_dropped_desc">Notifies parents immediately when their child is marked Dropped off.</string>
+</resources>

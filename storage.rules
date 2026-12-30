@@ -1,0 +1,89 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // Default deny for all storage paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Named Firestore database used by Kidzo
+    function dbName() {
+      return 'ai-studio-android-kidzo-8662168b-173e-43fa-9183-7fd87f250f4e';
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (
+          request.auth.token.email == 'medisettinaidu1986@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        firestore.exists(/databases/$(dbName())/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function studentExists(studentId) {
+      return firestore.exists(/databases/$(dbName())/documents/students/$(studentId));
+    }
+
+    function studentData(studentId) {
+      return firestore.get(/databases/$(dbName())/documents/students/$(studentId)).data;
+    }
+
+    function rosterExists(studentId) {
+      return firestore.exists(/databases/$(dbName())/documents/driverRoster/$(studentId));
+    }
+
+    function rosterData(studentId) {
+      return firestore.get(/databases/$(dbName())/documents/driverRoster/$(studentId)).data;
+    }
+
+    function isStudentParent(studentId) {
+      return isSignedIn() &&
+        studentExists(studentId) &&
+        studentData(studentId).parentUid == request.auth.uid;
+    }
+
+    // Drivers only check the driver-safe projection AND require active parent consent!
+    function isConsentedStudentDriver(studentId) {
+      return isSignedIn() &&
+        rosterExists(studentId) &&
+        rosterData(studentId).driverUid == request.auth.uid &&
+        rosterData(studentId).photoConsent == true;
+    }
+
+    function hasParentPhotoConsent(studentId) {
+      return studentExists(studentId) &&
+        studentData(studentId).photoConsent == true;
+    }
+
+    function isValidPhotoUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    // Student photos: STRICTLY require explicit parent photoConsent == true in Firestore.
+    // Drivers can ONLY read photos for their assigned students when consent is granted (never upload/overwrite/delete).
+    match /students/{studentId}/photos/{fileName} {
+      allow read: if isSignedIn() &&
+        fileName.matches('^[a-zA-Z0-9_\\-\\.]+$') &&
+        (isAdmin() || isStudentParent(studentId) || isConsentedStudentDriver(studentId));
+
+      allow create, update: if isSignedIn() &&
+        fileName.matches('^[a-zA-Z0-9_\\-\\.]+$') &&
+        (isAdmin() || isStudentParent(studentId)) &&
+        hasParentPhotoConsent(studentId) &&
+        isValidPhotoUpload();
+
+      allow delete: if isSignedIn() &&
+        fileName.matches('^[a-zA-Z0-9_\\-\\.]+$') &&
+        (isAdmin() || isStudentParent(studentId));
+    }
+  }
+}

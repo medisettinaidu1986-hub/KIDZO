@@ -1,0 +1,831 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // GLOBAL DEFAULT DENY SAFETY NET
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // CORE PRIMITIVES & MULTI-TENANT ROLE HELPERS (Server-side data only)
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-\\.@]+$');
+    }
+
+    function isValidDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSchoolId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function adminDocExists() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function userProfileExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function callerSchoolId() {
+      return adminDocExists() && ('schoolId' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data)
+        ? get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.schoolId
+        : (userProfileExists() && ('schoolId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolId
+            : '');
+    }
+
+    // Zero-trust school Admin check: requires server-written /admins/{uid} with a non-empty schoolId.
+    function isSchoolAdmin() {
+      return isSignedIn() && adminDocExists() && isValidSchoolId(callerSchoolId());
+    }
+
+    function isSameSchool(schoolId) {
+      return isSignedIn() &&
+        isValidSchoolId(callerSchoolId()) &&
+        schoolId is string &&
+        schoolId == callerSchoolId();
+    }
+
+    function isDriver() {
+      return isSignedIn() && userProfileExists() && userRole() == 'driver' && isValidSchoolId(callerSchoolId());
+    }
+
+    function isParent() {
+      return isSignedIn() && userProfileExists() && userRole() == 'parent' && isValidSchoolId(callerSchoolId());
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3 &&
+        request.auth.token.email_verified == true;
+    }
+
+    function normalizedAuthEmail() {
+      return request.auth.token.email.trim().lower();
+    }
+
+    function isInviteForCaller(inviteData) {
+      return hasVerifiedEmail() &&
+        inviteData.email is string &&
+        inviteData.email.trim().lower() == normalizedAuthEmail();
+    }
+
+    function isDriverAssignedToBus(busId) {
+      return isDriver() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.assignedBusId == busId;
+    }
+
+    function isOwningParentOfStudent(studentId) {
+      return isParent() &&
+        exists(/databases/$(database)/documents/students/$(studentId)) &&
+        get(/databases/$(database)/documents/students/$(studentId)).data.parentUid == request.auth.uid &&
+        isSameSchool(get(/databases/$(database)/documents/students/$(studentId)).data.schoolId);
+    }
+
+    function isValidInviteClaimForUser(uid, data) {
+      let invite = get(/databases/$(database)/documents/accountInvites/$(data.inviteId)).data;
+      let claimedInvite = getAfter(/databases/$(database)/documents/accountInvites/$(data.inviteId)).data;
+      return hasVerifiedEmail() &&
+        uid == request.auth.uid &&
+        data.userId == request.auth.uid &&
+        data.email is string &&
+        data.email.trim().lower() == normalizedAuthEmail() &&
+        data.role in ['driver', 'parent'] &&
+        isValidId(data.inviteId) &&
+        exists(/databases/$(database)/documents/accountInvites/$(data.inviteId)) &&
+        invite.status == 'pending' &&
+        isInviteForCaller(invite) &&
+        isValidSchoolId(invite.schoolId) &&
+        data.schoolId == invite.schoolId &&
+        data.role == invite.role &&
+        (invite.role != 'driver' || data.assignedBusId == invite.busId) &&
+        (invite.role != 'parent' || !('assignedBusId' in data) || data.assignedBusId == '') &&
+        claimedInvite.status == 'claimed' &&
+        claimedInvite.claimedByUid == request.auth.uid;
+    }
+
+    function isValidDriverClaim(driverId, data) {
+      let profile = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      let invite = get(/databases/$(database)/documents/accountInvites/$(profile.inviteId)).data;
+      let claimedInvite = getAfter(/databases/$(database)/documents/accountInvites/$(profile.inviteId)).data;
+      return hasVerifiedEmail() &&
+        driverId == request.auth.uid &&
+        data.driverUid == request.auth.uid &&
+        data.email is string &&
+        data.email.trim().lower() == normalizedAuthEmail() &&
+        profile.role == 'driver' &&
+        profile.inviteId is string &&
+        isValidId(profile.inviteId) &&
+        exists(/databases/$(database)/documents/accountInvites/$(profile.inviteId)) &&
+        invite.status == 'pending' &&
+        invite.role == 'driver' &&
+        isInviteForCaller(invite) &&
+        isValidSchoolId(invite.schoolId) &&
+        data.schoolId == invite.schoolId &&
+        profile.schoolId == invite.schoolId &&
+        data.name == invite.name &&
+        data.phone == invite.phone &&
+        data.loginId == invite.loginId &&
+        data.busId == invite.busId &&
+        data.busName == invite.busName &&
+        profile.assignedBusId == invite.busId &&
+        claimedInvite.status == 'claimed' &&
+        claimedInvite.claimedByUid == request.auth.uid;
+    }
+
+    function isValidParentClaim(parentId, data) {
+      let profile = getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      let invite = get(/databases/$(database)/documents/accountInvites/$(profile.inviteId)).data;
+      let claimedInvite = getAfter(/databases/$(database)/documents/accountInvites/$(profile.inviteId)).data;
+      return hasVerifiedEmail() &&
+        parentId == request.auth.uid &&
+        data.parentUid == request.auth.uid &&
+        data.email is string &&
+        data.email.trim().lower() == normalizedAuthEmail() &&
+        profile.role == 'parent' &&
+        profile.inviteId is string &&
+        isValidId(profile.inviteId) &&
+        exists(/databases/$(database)/documents/accountInvites/$(profile.inviteId)) &&
+        invite.status == 'pending' &&
+        invite.role == 'parent' &&
+        isInviteForCaller(invite) &&
+        isValidSchoolId(invite.schoolId) &&
+        data.schoolId == invite.schoolId &&
+        profile.schoolId == invite.schoolId &&
+        data.name == invite.name &&
+        data.phone == invite.phone &&
+        data.loginId == invite.loginId &&
+        data.address == invite.address &&
+        claimedInvite.status == 'claimed' &&
+        claimedInvite.claimedByUid == request.auth.uid;
+    }
+
+    // =========================================================================
+    // SCHEMA VALIDATORS (Enforced on EVERY create and update)
+    // =========================================================================
+    function isValidUserProfile(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isOptionalString(data, 'schoolDisplayName', 80) &&
+        isNonEmptyString(data.userId, 1, 128) &&
+        isNonEmptyString(data.email, 3, 254) &&
+        isNonEmptyString(data.displayName, 1, 100) &&
+        data.role in ['admin', 'driver', 'parent'] &&
+        isOptionalString(data, 'assignedBusId', 64) &&
+        isOptionalString(data, 'inviteId', 128) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt) &&
+        (data.role != 'driver' || ('assignedBusId' in data && isNonEmptyString(data.assignedBusId, 1, 64)));
+    }
+
+    function isValidBus(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.name, 1, 60) &&
+        isNonEmptyString(data.routeLabel, 1, 160) &&
+        isOptionalString(data, 'driverUid', 128) &&
+        isOptionalString(data, 'driverName', 100) &&
+        isOptionalString(data, 'driverPhone', 40) &&
+        data.parentUids is list &&
+        data.parentUids.size() <= 50 &&
+        (data.parentUids.size() == 0 || data.parentUids[0] is string) &&
+        data.progressPercent is int &&
+        data.progressPercent >= 0 &&
+        data.progressPercent <= 100 &&
+        data.playing is bool &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDriverBus(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.name, 1, 60) &&
+        isNonEmptyString(data.routeLabel, 1, 160) &&
+        isOptionalString(data, 'driverUid', 128) &&
+        isOptionalString(data, 'driverName', 100) &&
+        data.progressPercent is int &&
+        data.progressPercent >= 0 &&
+        data.progressPercent <= 100 &&
+        data.playing is bool &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDriver(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.driverUid, 1, 128) &&
+        isNonEmptyString(data.name, 1, 100) &&
+        isNonEmptyString(data.phone, 1, 40) &&
+        isOptionalString(data, 'email', 254) &&
+        isNonEmptyString(data.loginId, 1, 80) &&
+        isNonEmptyString(data.busId, 1, 64) &&
+        isNonEmptyString(data.busName, 1, 60) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidParent(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.parentUid, 1, 128) &&
+        isNonEmptyString(data.name, 1, 100) &&
+        isNonEmptyString(data.phone, 1, 40) &&
+        isOptionalString(data, 'email', 254) &&
+        isNonEmptyString(data.loginId, 1, 80) &&
+        isNonEmptyString(data.address, 1, 240) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStudent(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.qrId, 3, 64) &&
+        data.qrId.matches('^KZ-[a-zA-Z0-9\\-]+$') &&
+        isNonEmptyString(data.name, 1, 100) &&
+        isNonEmptyString(data.studentClass, 1, 40) &&
+        isNonEmptyString(data.parentUid, 1, 128) &&
+        isNonEmptyString(data.parentName, 1, 100) &&
+        isNonEmptyString(data.stopName, 1, 120) &&
+        isNonEmptyString(data.busId, 1, 64) &&
+        isNonEmptyString(data.busName, 1, 60) &&
+        isNonEmptyString(data.driverUid, 1, 128) &&
+        data.boarded is bool &&
+        data.photoConsent is bool &&
+        (!('photoConsentUpdatedAt' in data) || isValidTimestamp(data.photoConsentUpdatedAt)) &&
+        isOptionalString(data, 'photoUrl', 1024) &&
+        (!('photoUrl' in data) || data.photoUrl.size() == 0 || data.photoConsent == true) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDriverRosterItem(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.qrId, 3, 64) &&
+        data.qrId.matches('^KZ-[a-zA-Z0-9\\-]+$') &&
+        isNonEmptyString(data.name, 1, 100) &&
+        isNonEmptyString(data.stopName, 1, 120) &&
+        isNonEmptyString(data.busId, 1, 64) &&
+        isNonEmptyString(data.busName, 1, 60) &&
+        isNonEmptyString(data.driverUid, 1, 128) &&
+        data.boarded is bool &&
+        data.photoConsent is bool &&
+        isOptionalString(data, 'photoUrl', 1024) &&
+        (!('photoUrl' in data) || data.photoUrl.size() == 0 || data.photoConsent == true) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidNotification(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.title, 1, 100) &&
+        isNonEmptyString(data.message, 1, 400) &&
+        isNonEmptyString(data.busId, 1, 64) &&
+        isNonEmptyString(data.busName, 1, 60) &&
+        data.type in ['boarded', 'picked_up', 'dropped', 'sos', 'info'] &&
+        isOptionalString(data, 'studentId', 128) &&
+        isOptionalString(data, 'studentName', 100) &&
+        isOptionalString(data, 'location', 120) &&
+        (!('tripPeriod' in data) || data.tripPeriod in ['morning', 'evening']) &&
+        (!('dateKey' in data) || (data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))) &&
+        (!('droppedAt' in data) || isValidTimestamp(data.droppedAt)) &&
+        isNonEmptyString(data.parentUid, 1, 128) &&
+        isNonEmptyString(data.driverUid, 1, 128) &&
+        isNonEmptyString(data.createdByUid, 1, 128) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidDriverEvent(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isNonEmptyString(data.title, 1, 100) &&
+        isNonEmptyString(data.message, 1, 400) &&
+        isNonEmptyString(data.busId, 1, 64) &&
+        isNonEmptyString(data.busName, 1, 60) &&
+        data.type in ['boarded', 'picked_up', 'dropped', 'sos', 'info'] &&
+        isOptionalString(data, 'studentId', 128) &&
+        isOptionalString(data, 'location', 120) &&
+        (!('tripPeriod' in data) || data.tripPeriod in ['morning', 'evening']) &&
+        (!('dateKey' in data) || (data.dateKey is string && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))) &&
+        (!(data.type in ['dropped', 'picked_up']) || (
+          'studentId' in data &&
+          isNonEmptyString(data.studentId, 1, 128) &&
+          'location' in data &&
+          isNonEmptyString(data.location, 1, 120)
+        )) &&
+        isNonEmptyString(data.driverUid, 1, 128) &&
+        isNonEmptyString(data.createdByUid, 1, 128) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAccountInvite(data) {
+      return isValidSchoolId(data.schoolId) &&
+        isOptionalString(data, 'schoolDisplayName', 80) &&
+        isNonEmptyString(data.email, 3, 254) &&
+        data.role in ['driver', 'parent'] &&
+        isNonEmptyString(data.name, 1, 100) &&
+        isNonEmptyString(data.phone, 1, 40) &&
+        isNonEmptyString(data.loginId, 1, 80) &&
+        isOptionalString(data, 'busId', 64) &&
+        isOptionalString(data, 'busName', 60) &&
+        isOptionalString(data, 'address', 240) &&
+        data.status in ['pending', 'claimed', 'revoked'] &&
+        isNonEmptyString(data.createdByUid, 1, 128) &&
+        isOptionalString(data, 'claimedByUid', 128) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt) &&
+        (data.role != 'driver' || ('busId' in data && isNonEmptyString(data.busId, 1, 64)));
+    }
+
+    function isValidFcmToken(data) {
+      return isNonEmptyString(data.userId, 1, 128) &&
+        isNonEmptyString(data.token, 20, 4096) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // =========================================================================
+    // /schools/{schoolId} — Readable ONLY by members of that school; server writes only
+    // =========================================================================
+    match /schools/{schoolId} {
+      allow get: if isSignedIn() && isValidSchoolId(schoolId) && isSameSchool(schoolId);
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // /admins/{uid} — Client writes strictly forbidden (server Cloud Function only)
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidDocId(uid) && (
+        request.auth.uid == uid ||
+        (isSchoolAdmin() && isSameSchool(existing().schoolId))
+      );
+      allow list: if isSchoolAdmin() && isSameSchool(resource.data.schoolId);
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // /users/{uid} — Scoped strictly to own user OR same-school admin
+    // =========================================================================
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidDocId(uid) && (
+        request.auth.uid == uid ||
+        (isSchoolAdmin() && isSameSchool(existing().schoolId))
+      );
+      allow list: if isSchoolAdmin() && isSameSchool(resource.data.schoolId);
+
+      allow create: if isSignedIn() &&
+        isValidDocId(uid) &&
+        incoming().keys().hasAll(['schoolId', 'userId', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'schoolDisplayName', 'userId', 'email', 'displayName', 'role', 'assignedBusId', 'inviteId', 'createdAt', 'updatedAt']) &&
+        incoming().userId == uid &&
+        isValidUserProfile(incoming()) && (
+          (isSchoolAdmin() && isSameSchool(incoming().schoolId) && incoming().role in ['driver', 'parent']) ||
+          ('inviteId' in incoming() && isValidInviteClaimForUser(uid, incoming()))
+        );
+
+      allow update: if isSchoolAdmin() &&
+        isValidDocId(uid) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().role in ['driver', 'parent'] &&
+        isValidUserProfile(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['schoolDisplayName', 'email', 'displayName', 'role', 'assignedBusId', 'inviteId', 'updatedAt']);
+
+      allow delete: if isSchoolAdmin() && isValidDocId(uid) && isSameSchool(existing().schoolId) && existing().role in ['driver', 'parent'];
+    }
+
+    // =========================================================================
+    // /buses/{busId} — Same-school Admin & owning Parent ONLY (Drivers DENIED)
+    // =========================================================================
+    match /buses/{busId} {
+      allow get: if isSignedIn() && isValidDocId(busId) && isSameSchool(existing().schoolId) && (
+        isSchoolAdmin() ||
+        (isParent() && request.auth.uid in existing().parentUids)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        isSchoolAdmin() ||
+        (isParent() && request.auth.uid in resource.data.parentUids)
+      );
+
+      allow create: if isSchoolAdmin() &&
+        isValidDocId(busId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'name', 'routeLabel', 'parentUids', 'progressPercent', 'playing', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'name', 'routeLabel', 'driverUid', 'driverName', 'driverPhone', 'parentUids', 'progressPercent', 'playing', 'updatedAt']) &&
+        isValidBus(incoming());
+
+      allow update: if isSchoolAdmin() &&
+        isValidDocId(busId) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        isValidBus(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'routeLabel', 'driverUid', 'driverName', 'driverPhone', 'parentUids', 'progressPercent', 'playing', 'updatedAt']);
+
+      allow delete: if isSchoolAdmin() && isValidDocId(busId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /driverBuses/{busId} — Same-school Admin & assigned Driver ONLY
+    // =========================================================================
+    match /driverBuses/{busId} {
+      allow get: if isSignedIn() && isValidDocId(busId) && isSameSchool(existing().schoolId) && (
+        isSchoolAdmin() ||
+        (isDriver() && existing().driverUid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        isSchoolAdmin() ||
+        (isDriver() && resource.data.driverUid == request.auth.uid)
+      );
+
+      allow create: if isSchoolAdmin() &&
+        isValidDocId(busId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'name', 'routeLabel', 'progressPercent', 'playing', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'name', 'routeLabel', 'driverUid', 'driverName', 'progressPercent', 'playing', 'updatedAt']) &&
+        isValidDriverBus(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidDocId(busId) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        isValidDriverBus(incoming()) && (
+          (
+            isSchoolAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'routeLabel', 'driverUid', 'driverName', 'progressPercent', 'playing', 'updatedAt'])
+          ) ||
+          (
+            isDriver() &&
+            existing().driverUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['progressPercent', 'playing', 'updatedAt'])
+          ) ||
+          (
+            isDriverAssignedToBus(busId) &&
+            (!('driverUid' in existing()) || existing().driverUid == '' || existing().driverUid == 'unassigned_driver') &&
+            incoming().driverUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['driverUid', 'driverName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSchoolAdmin() && isValidDocId(busId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /drivers/{driverId} — Same-school Admin & owning Driver ONLY
+    // =========================================================================
+    match /drivers/{driverId} {
+      allow get: if isSignedIn() && isValidDocId(driverId) && isSameSchool(existing().schoolId) && (
+        isSchoolAdmin() ||
+        (isDriver() && existing().driverUid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        isSchoolAdmin() ||
+        (isDriver() && resource.data.driverUid == request.auth.uid)
+      );
+
+      allow create: if isSignedIn() &&
+        isValidDocId(driverId) &&
+        incoming().keys().hasAll(['schoolId', 'driverUid', 'name', 'phone', 'loginId', 'busId', 'busName', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'driverUid', 'name', 'phone', 'email', 'loginId', 'busId', 'busName', 'createdAt', 'updatedAt']) &&
+        isValidDriver(incoming()) && (
+          (
+            isSchoolAdmin() &&
+            isSameSchool(incoming().schoolId) &&
+            exists(/databases/$(database)/documents/buses/$(incoming().busId)) &&
+            get(/databases/$(database)/documents/buses/$(incoming().busId)).data.schoolId == incoming().schoolId
+          ) ||
+          isValidDriverClaim(driverId, incoming())
+        );
+
+      allow update: if isSchoolAdmin() &&
+        isValidDocId(driverId) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        isValidDriver(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['driverUid', 'name', 'phone', 'email', 'loginId', 'busId', 'busName', 'updatedAt']);
+
+      allow delete: if isSchoolAdmin() && isValidDocId(driverId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /parents/{parentId} — Same-school Admin & owning Parent ONLY
+    // =========================================================================
+    match /parents/{parentId} {
+      allow get: if isSignedIn() && isValidDocId(parentId) && isSameSchool(existing().schoolId) && (
+        isSchoolAdmin() ||
+        (isParent() && existing().parentUid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        isSchoolAdmin() ||
+        (isParent() && resource.data.parentUid == request.auth.uid)
+      );
+
+      allow create: if isSignedIn() &&
+        isValidDocId(parentId) &&
+        incoming().keys().hasAll(['schoolId', 'parentUid', 'name', 'phone', 'loginId', 'address', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'parentUid', 'name', 'phone', 'email', 'loginId', 'address', 'createdAt', 'updatedAt']) &&
+        isValidParent(incoming()) && (
+          (isSchoolAdmin() && isSameSchool(incoming().schoolId)) ||
+          isValidParentClaim(parentId, incoming())
+        );
+
+      allow update: if isSchoolAdmin() &&
+        isValidDocId(parentId) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        isValidParent(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['parentUid', 'name', 'phone', 'email', 'loginId', 'address', 'updatedAt']);
+
+      allow delete: if isSchoolAdmin() && isValidDocId(parentId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /students/{studentId} — Same-school Admin & owning Parent ONLY (Drivers DENIED)
+    // =========================================================================
+    match /students/{studentId} {
+      allow get: if isSignedIn() && isValidDocId(studentId) && isSameSchool(existing().schoolId) && (
+        isSchoolAdmin() ||
+        (isParent() && existing().parentUid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        isSchoolAdmin() ||
+        (isParent() && resource.data.parentUid == request.auth.uid)
+      );
+
+      allow create: if isSchoolAdmin() &&
+        isValidDocId(studentId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'qrId', 'name', 'studentClass', 'parentUid', 'parentName', 'stopName', 'busId', 'busName', 'driverUid', 'boarded', 'photoConsent', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'qrId', 'name', 'studentClass', 'parentUid', 'parentName', 'stopName', 'busId', 'busName', 'driverUid', 'boarded', 'photoConsent', 'photoConsentUpdatedAt', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        isValidStudent(incoming()) &&
+        existsAfter(/databases/$(database)/documents/buses/$(incoming().busId)) &&
+        getAfter(/databases/$(database)/documents/buses/$(incoming().busId)).data.schoolId == incoming().schoolId;
+
+      allow update: if isSignedIn() &&
+        isValidDocId(studentId) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        isValidStudent(incoming()) &&
+        incoming().createdAt == existing().createdAt && (
+          (
+            isSchoolAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['qrId', 'name', 'studentClass', 'parentUid', 'parentName', 'stopName', 'busId', 'busName', 'driverUid', 'boarded', 'photoConsent', 'photoConsentUpdatedAt', 'photoUrl', 'updatedAt'])
+          ) ||
+          (
+            isParent() &&
+            existing().parentUid == request.auth.uid &&
+            incoming().parentUid == existing().parentUid &&
+            incoming().driverUid == existing().driverUid &&
+            incoming().busId == existing().busId &&
+            incoming().boarded == existing().boarded &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['photoConsent', 'photoConsentUpdatedAt', 'photoUrl', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSchoolAdmin() && isValidDocId(studentId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /driverRoster/{studentId} — Same-school Admin & assigned Driver ONLY
+    // =========================================================================
+    match /driverRoster/{studentId} {
+      allow get: if isSignedIn() && isValidDocId(studentId) && isSameSchool(existing().schoolId) && (
+        isSchoolAdmin() ||
+        (isDriver() && existing().driverUid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        isSchoolAdmin() ||
+        (isDriver() && resource.data.driverUid == request.auth.uid)
+      );
+
+      allow create: if isSchoolAdmin() &&
+        isValidDocId(studentId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'qrId', 'name', 'stopName', 'busId', 'busName', 'driverUid', 'boarded', 'photoConsent', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'qrId', 'name', 'stopName', 'busId', 'busName', 'driverUid', 'boarded', 'photoConsent', 'photoUrl', 'createdAt', 'updatedAt']) &&
+        isValidDriverRosterItem(incoming()) &&
+        existsAfter(/databases/$(database)/documents/driverBuses/$(incoming().busId)) &&
+        getAfter(/databases/$(database)/documents/driverBuses/$(incoming().busId)).data.schoolId == incoming().schoolId;
+
+      allow update: if isSignedIn() &&
+        isValidDocId(studentId) &&
+        isSameSchool(existing().schoolId) &&
+        incoming().schoolId == existing().schoolId &&
+        isValidDriverRosterItem(incoming()) &&
+        incoming().createdAt == existing().createdAt && (
+          (
+            isSchoolAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['qrId', 'name', 'stopName', 'busId', 'busName', 'driverUid', 'boarded', 'photoConsent', 'photoUrl', 'updatedAt'])
+          ) ||
+          (
+            isDriver() &&
+            existing().driverUid == request.auth.uid &&
+            incoming().driverUid == existing().driverUid &&
+            incoming().busId == existing().busId &&
+            incoming().photoConsent == existing().photoConsent &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['boarded', 'updatedAt']) ||
+              (
+                existing().photoConsent == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['boarded', 'photoUrl', 'updatedAt'])
+              )
+            )
+          ) ||
+          (
+            isOwningParentOfStudent(studentId) &&
+            incoming().driverUid == existing().driverUid &&
+            incoming().busId == existing().busId &&
+            incoming().boarded == existing().boarded &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['photoConsent', 'photoUrl', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSchoolAdmin() && isValidDocId(studentId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /notifications/{notificationId} — Strict same-school + parent-only privacy
+    // =========================================================================
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidDocId(notificationId) && isSameSchool(existing().schoolId) && (
+        (isParent() && existing().parentUid == request.auth.uid) ||
+        (isSchoolAdmin() && !(existing().type in ['dropped', 'picked_up']))
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && (
+        (isParent() && resource.data.parentUid == request.auth.uid) ||
+        (isSchoolAdmin() && !(resource.data.type in ['dropped', 'picked_up']))
+      );
+
+      allow create: if isSchoolAdmin() &&
+        isValidDocId(notificationId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'title', 'message', 'busId', 'busName', 'type', 'parentUid', 'driverUid', 'createdByUid', 'createdAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'title', 'message', 'busId', 'busName', 'type', 'studentId', 'studentName', 'location', 'tripPeriod', 'dateKey', 'droppedAt', 'parentUid', 'driverUid', 'createdByUid', 'createdAt']) &&
+        incoming().createdByUid == request.auth.uid &&
+        !(incoming().type in ['dropped', 'picked_up']) &&
+        isValidNotification(incoming());
+
+      allow update: if false;
+      allow delete: if isSchoolAdmin() &&
+        isValidDocId(notificationId) &&
+        isSameSchool(existing().schoolId) &&
+        !(existing().type in ['dropped', 'picked_up']);
+    }
+
+    // =========================================================================
+    // /driverEvents/{eventId} — Same-school immutable driver event log
+    // =========================================================================
+    match /driverEvents/{eventId} {
+      allow get: if isSignedIn() && isValidDocId(eventId) && isSameSchool(existing().schoolId) && !(existing().type in ['dropped', 'picked_up']) && (
+        isSchoolAdmin() ||
+        (isDriver() && existing().driverUid == request.auth.uid)
+      );
+
+      allow list: if isSignedIn() && isSameSchool(resource.data.schoolId) && !(resource.data.type in ['dropped', 'picked_up']) && (
+        isSchoolAdmin() ||
+        (isDriver() && resource.data.driverUid == request.auth.uid)
+      );
+
+      allow create: if isSignedIn() &&
+        isValidDocId(eventId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'title', 'message', 'busId', 'busName', 'type', 'driverUid', 'createdByUid', 'createdAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'title', 'message', 'busId', 'busName', 'type', 'studentId', 'location', 'tripPeriod', 'dateKey', 'driverUid', 'createdByUid', 'createdAt']) &&
+        incoming().createdByUid == request.auth.uid &&
+        isValidDriverEvent(incoming()) && (
+          isSchoolAdmin() ||
+          (
+            isDriver() &&
+            incoming().driverUid == request.auth.uid &&
+            isDriverAssignedToBus(incoming().busId) &&
+            exists(/databases/$(database)/documents/driverBuses/$(incoming().busId)) &&
+            get(/databases/$(database)/documents/driverBuses/$(incoming().busId)).data.schoolId == incoming().schoolId
+          )
+        );
+
+      allow update: if false;
+      allow delete: if isSchoolAdmin() &&
+        isValidDocId(eventId) &&
+        isSameSchool(existing().schoolId) &&
+        !(existing().type in ['dropped', 'picked_up']);
+    }
+
+    // =========================================================================
+    // /accountInvites/{inviteId} — School-scoped Admin allowlist
+    // =========================================================================
+    match /accountInvites/{inviteId} {
+      allow get: if (isSchoolAdmin() && isSameSchool(existing().schoolId)) || (
+        isValidId(inviteId) &&
+        hasVerifiedEmail() &&
+        isInviteForCaller(existing())
+      );
+
+      allow list: if (isSchoolAdmin() && isSameSchool(resource.data.schoolId)) || (
+        hasVerifiedEmail() &&
+        resource.data.email == normalizedAuthEmail() &&
+        resource.data.status == 'pending'
+      );
+
+      allow create: if isSchoolAdmin() &&
+        isValidId(inviteId) &&
+        isSameSchool(incoming().schoolId) &&
+        incoming().keys().hasAll(['schoolId', 'email', 'role', 'name', 'phone', 'loginId', 'status', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['schoolId', 'schoolDisplayName', 'email', 'role', 'name', 'phone', 'loginId', 'busId', 'busName', 'address', 'status', 'claimedByUid', 'createdByUid', 'createdAt', 'updatedAt']) &&
+        incoming().createdByUid == request.auth.uid &&
+        isValidAccountInvite(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidId(inviteId) &&
+        isValidAccountInvite(incoming()) &&
+        incoming().schoolId == existing().schoolId &&
+        incoming().createdAt == existing().createdAt && (
+          (
+            isSchoolAdmin() &&
+            isSameSchool(existing().schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['schoolDisplayName', 'role', 'name', 'phone', 'loginId', 'busId', 'busName', 'address', 'status', 'claimedByUid', 'updatedAt'])
+          ) ||
+          (
+            hasVerifiedEmail() &&
+            existing().status == 'pending' &&
+            existing().role in ['driver', 'parent'] &&
+            isInviteForCaller(existing()) &&
+            incoming().status == 'claimed' &&
+            incoming().claimedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimedByUid', 'updatedAt']) &&
+            getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.inviteId == inviteId &&
+            getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == existing().role &&
+            getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolId == existing().schoolId
+          )
+        );
+
+      allow delete: if isSchoolAdmin() && isValidId(inviteId) && isSameSchool(existing().schoolId);
+    }
+
+    // =========================================================================
+    // /fcmTokens/{uid}/devices/{deviceId} — Parent-only push notification tokens
+    // =========================================================================
+    match /fcmTokens/{uid}/devices/{deviceId} {
+      allow get: if isSignedIn() &&
+        isParent() &&
+        isValidDocId(uid) &&
+        isValidDocId(deviceId) &&
+        request.auth.uid == uid;
+
+      allow list: if false;
+
+      allow create, update: if isSignedIn() &&
+        isParent() &&
+        isValidDocId(uid) &&
+        isValidDocId(deviceId) &&
+        request.auth.uid == uid &&
+        incoming().keys().hasAll(['userId', 'token', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'token', 'updatedAt']) &&
+        incoming().userId == uid &&
+        isValidFcmToken(incoming());
+
+      allow delete: if isSignedIn() &&
+        isValidDocId(uid) &&
+        isValidDocId(deviceId) &&
+        request.auth.uid == uid;
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "databaseId": "ai-studio-android-kidzo-8662168b-173e-43fa-9183-7fd87f250f4e",
+  "collections": {
+    "schools": {
+      "description": "Registered schools (server-written only; readable strictly by members of that school)",
+      "fields": ["schoolId", "schoolName", "appDisplayName", "area", "address", "adminUid", "adminName", "adminPhone", "adminEmail", "legacyMigrated", "createdAt", "updatedAt"]
+    },
+    "admins": {
+      "description": "Trusted school admin marker docs with server-assigned schoolId (client writes forbidden)",
+      "fields": ["email", "schoolId", "schoolDisplayName", "createdAt", "updatedAt"]
+    },
+    "users": {
+      "description": "Server-managed user role & school profiles",
+      "fields": ["schoolId", "schoolDisplayName?", "userId", "email", "displayName", "role", "assignedBusId?", "inviteId?", "createdAt", "updatedAt"]
+    },
+    "buses": {
+      "description": "Same-school Admin and owning Parent bus records (contains parentUids; denied to Drivers & other schools)",
+      "fields": ["schoolId", "name", "routeLabel", "driverUid?", "driverName?", "driverPhone?", "parentUids", "progressPercent", "playing", "updatedAt"]
+    },
+    "driverBuses": {
+      "description": "Driver-safe same-school bus projection (no parentUids, no driverPhone)",
+      "fields": ["schoolId", "name", "routeLabel", "driverUid?", "driverName?", "progressPercent", "playing", "updatedAt"]
+    },
+    "drivers": {
+      "description": "Same-school Admin and owning Driver profile",
+      "fields": ["schoolId", "driverUid", "name", "phone", "email?", "loginId", "busId", "busName", "createdAt", "updatedAt"]
+    },
+    "parents": {
+      "description": "Same-school Admin and owning Parent profile",
+      "fields": ["schoolId", "parentUid", "name", "phone", "email?", "loginId", "address", "createdAt", "updatedAt"]
+    },
+    "students": {
+      "description": "Same-school Admin and owning Parent student record (denied to Drivers & other schools)",
+      "fields": ["schoolId", "qrId", "name", "studentClass", "parentUid", "parentName", "stopName", "busId", "busName", "driverUid", "boarded", "photoConsent", "photoConsentUpdatedAt?", "photoUrl?", "createdAt", "updatedAt"]
+    },
+    "driverRoster": {
+      "description": "Driver-safe same-school student projection (no parent PII; photoUrl strictly gated by photoConsent)",
+      "fields": ["schoolId", "qrId", "name", "stopName", "busId", "busName", "driverUid", "boarded", "photoConsent", "photoUrl?", "createdAt", "updatedAt"]
+    },
+    "notifications": {
+      "description": "Same-school parent-only notifications for picked_up and dropped (Admin denied); Admin reads boarded/sos/info for own school only",
+      "fields": ["schoolId", "title", "message", "busId", "busName", "type", "studentId?", "studentName?", "location?", "tripPeriod?", "dateKey?", "droppedAt?", "parentUid", "driverUid", "createdByUid", "createdAt"]
+    },
+    "driverEvents": {
+      "description": "Same-school immutable driver-emitted events fanned out server-side",
+      "fields": ["schoolId", "title", "message", "busId", "busName", "type", "studentId?", "location?", "tripPeriod?", "dateKey?", "driverUid", "createdByUid", "createdAt"]
+    },
+    "accountInvites": {
+      "description": "School-scoped Admin-only invite allowlist",
+      "fields": ["schoolId", "schoolDisplayName?", "email", "role", "name", "phone", "loginId", "busId?", "busName?", "address?", "status", "claimedByUid?", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "fcmTokens/{uid}/devices": {
+      "description": "Parent-only FCM device push tokens",
+      "fields": ["userId", "token", "updatedAt"]
+    }
+  }
+}
