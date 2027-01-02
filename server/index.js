@@ -36,7 +36,10 @@ function callable(name, handler) {
       const idToken = (req.get("Authorization") || "").replace(/^Bearer /, "");
       const token = await getAuth()
         .verifyIdToken(idToken)
-        .catch(() => { throw new HttpsError("unauthenticated", "Sign-in is required."); });
+        .catch((e) => {
+  console.error("TOKEN ERROR:", idToken ? "token received" : "no token", e.code, e.message);
+  throw new HttpsError("unauthenticated", "Sign-in is required.");
+});
       const result = await handler({ auth: { uid: token.uid, token }, data: req.body?.data });
       res.json({ result: result ?? null });
     } catch (err) {
